@@ -34,6 +34,17 @@ import {
 } from './lib/handoff.js'
 import { PairingGateway } from './lib/lan-gateway.js'
 import {
+  ATTACHMENT_LIMITS,
+  AttachmentInputError,
+  attachmentChunks,
+  attachmentReadErrorStatus,
+  attachmentSubmitErrorStatus,
+  contentDisposition,
+  literalPlusFileName,
+  parseAttachmentQuery,
+  parseSayAttachments,
+} from './lib/attachments.js'
+import {
   DECIDED_TTL_MS,
   DecisionBook,
   makeApprovalAnswerer,
@@ -56,7 +67,7 @@ export const inject = ['webServer']
 // 文件夹备注（会话标题）写在可见的「会话备注.txt」里；隐藏 JSON 给 App 读。
 const SESSION_NOTE_FILE = '会话备注.txt'
 const SESSION_META_FILE = '.pocket-session.json'
-const SESSION_DIR_RE = /^\d{3,4}$/
+const SESSION_DIR_RE = /^(\d{3,4})$/
 
 function cleanSessionTitle(title) {
   const text = String(title ?? '').replace(/\s+/g, ' ').trim()
@@ -84,7 +95,7 @@ function writeSessionWorkspaceNote(dir, { title, number, sessionId }) {
   try { fs.writeFileSync(path.join(dir, SESSION_META_FILE), JSON.stringify(meta, null, 2) + '\n') } catch {}
 }
 
-function allocateSessionWorkspace(base) {
+export function allocateSessionWorkspace(base) {
   let max = 0
   try {
     for (const entry of fs.readdirSync(base, { withFileTypes: true })) {
@@ -104,9 +115,71 @@ const JSON_NO_STORE = {
   'cache-control': 'no-store',
 }
 
-function sendJson(res, status, body) {
-  res.writeHead(status, JSON_NO_STORE)
+/** /pocket/say 的整次请求（上传 + 提示词准入）超时：给多附件上传留足时间。 */
+const SAY_TIMEOUT_MS = 120_000
+/** 读取一张已存图片/文件的超时（本机读写，正常远小于此）。 */
+const ATTACHMENT_READ_TIMEOUT_MS = 60_000
+
+function sendJson(res, status, body, extraHeaders = {}) {
+  if (res.writableEnded || res.destroyed) return
+  res.writeHead(status, { ...JSON_NO_STORE, ...extraHeaders })
   res.end(JSON.stringify(body))
+}
+
+/**
+ * 把一次 HTTP 请求和 AbortController 绑定：超时或客户端提前断开时取消正在做的附件 I/O。
+ * 关闭只在响应尚未结束时 abort，避免正常 res.end() 之后误取消。
+ */
+function requestAbort(res, timeoutMs) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(new Error('attachment request timeout')), timeoutMs)
+  timer.unref?.()
+  const onClose = () => {
+    if (!res.writableEnded) controller.abort(new Error('attachment client disconnected'))
+  }
+  res.on('close', onClose)
+  return {
+    signal: controller.signal,
+    dispose() {
+      clearTimeout(timer)
+      res.off('close', onClose)
+    },
+  }
+}
+
+/** 写一块流式响应并等待 drain，避免大文件把内存顶满。 */
+function writeResponseChunk(res, chunk) {
+  return new Promise((resolve, reject) => {
+    if (res.destroyed || res.writableEnded) {
+      reject(new Error('response-closed'))
+      return
+    }
+    let flushed
+    try {
+      flushed = res.write(chunk)
+    } catch (error) {
+      reject(error)
+      return
+    }
+    if (flushed) {
+      resolve()
+      return
+    }
+    const cleanup = () => {
+      res.off('drain', onDrain)
+      res.off('close', onClose)
+    }
+    const onDrain = () => {
+      cleanup()
+      resolve()
+    }
+    const onClose = () => {
+      cleanup()
+      reject(new Error('response-closed'))
+    }
+    res.on('drain', onDrain)
+    res.on('close', onClose)
+  })
 }
 
 function readRawBody(req, limitBytes = 64 * 1024) {
@@ -148,6 +221,45 @@ function readBody(req, limitBytes = 64 * 1024) {
       }
     })
     req.on('error', reject)
+  })
+}
+
+/**
+ * /pocket/say 专用的受限 JSON 读取：超限时不立刻 destroy 请求（那样客户端只会
+ * 收到 socket 错误），而是暂停请求、让路由回 413 + Connection: close，等响应写完
+ * 再关连接。调用方在收到 'body-too-large' 时需要 end 完成后关闭 req。
+ */
+function readJsonBody(req, limitBytes) {
+  return new Promise((resolve, reject) => {
+    let size = 0
+    let settled = false
+    const chunks = []
+    const fail = (error) => {
+      if (settled) return
+      settled = true
+      chunks.length = 0
+      reject(error)
+    }
+    req.on('data', (chunk) => {
+      if (settled) return
+      size += chunk.length
+      if (size > limitBytes) {
+        req.pause()
+        fail(new Error('body-too-large'))
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      if (settled) return
+      settled = true
+      try {
+        resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {})
+      } catch (error) {
+        reject(error)
+      }
+    })
+    req.on('error', (error) => fail(error))
   })
 }
 
@@ -562,6 +674,7 @@ export function apply(ctx) {
             handoff: true,
             handoffReceive: true,
             questions: true,
+            attachments: true,
             // 宿主有没有装语音转写插件（sensevoice 那套）；没有就别指望电脑端转写
             voice: Boolean(ctx.get('speechToText')),
             hostTranscribe: Boolean(ctx.get('speechToText')?.transcribe),
@@ -571,6 +684,8 @@ export function apply(ctx) {
           services: {
             sessionQuery: Boolean(ctx.get('sessionQuery')),
             sessionController: Boolean(ctx.get('sessionController')),
+            attachments: Boolean(ctx.get('attachments')),
+            fileUploads: Boolean(ctx.get('fileUploads')),
           },
           stats,
           pending: book.pendingCount,
@@ -730,7 +845,14 @@ export function apply(ctx) {
     }),
 
     // 续一句 / 新开一轮。签名来自 dsh-api-session-controller 的 SessionPromptRequest：
-    // { requestId, sessionId, mode: 'queue'|'steer', content: [{type:'text',text}] }
+    // { requestId, sessionId, mode: 'queue'|'steer',
+    //   content: [{type:'text',text}?, {type:'file',receiptId}...] }
+    //
+    // 附件（可选）：attachments: [{kind:'image'|'file', name, mediaType, dataBase64}]
+    // 图片走 ctx.fileUploads.uploadImageStream（存规范化后的 ImageAttachmentRef），
+    // 文件走 ctx.fileUploads.uploadStream（逐字节 FileAttachmentRef）；两者的收据
+    // 在 prompt 里都写成 {type:'file', receiptId}，由 session-controller 解析成
+    // image/file content block 并落到会话日志。
     safeRegister({
       kind: 'exact',
       path: '/pocket/say',
@@ -741,31 +863,100 @@ export function apply(ctx) {
 
         let body
         try {
-          body = await readBody(req)
+          body = await readJsonBody(req, ATTACHMENT_LIMITS.maxBodyBytes)
         } catch (error) {
-          return sendJson(res, 400, { ok: false, error: String(error?.message ?? error) })
+          const message = String(error?.message ?? error)
+          if (message === 'body-too-large') {
+            // 请求体超 64MiB：回 413 JSON 后关连接（不能先 destroy，否则客户端只看到连接被重置）。
+            if (!res.writableEnded && !res.destroyed) {
+              res.writeHead(413, { ...JSON_NO_STORE, connection: 'close' })
+              res.end(JSON.stringify({ ok: false, error: 'body-too-large' }), () => {
+                try { req.destroy() } catch {}
+              })
+            }
+            return
+          }
+          return sendJson(res, 400, { ok: false, error: message })
         }
         const sessionId = String(body?.sessionId ?? '')
-        const text = String(body?.text ?? '')
+        const rawText = body?.text
+        if (rawText !== undefined && typeof rawText !== 'string') {
+          return sendJson(res, 400, { ok: false, error: 'bad-text' })
+        }
+        const text = rawText ?? ''
         if (!sessionId) return sendJson(res, 400, { ok: false, error: 'missing-sessionId' })
-        if (!text.trim()) return sendJson(res, 400, { ok: false, error: 'empty-text' })
 
-        const signal = AbortSignal.timeout(60_000)
+        let attachments
         try {
+          attachments = parseSayAttachments(body?.attachments)
+        } catch (error) {
+          if (error instanceof AttachmentInputError) {
+            return sendJson(res, error.status, { ok: false, error: error.code })
+          }
+          throw error
+        }
+        if (!text.trim() && attachments.length === 0) {
+          return sendJson(res, 400, { ok: false, error: 'empty-text' })
+        }
+
+        // 只有带附件时才需要 fileUploads；纯文本消息保持原来的依赖面。
+        const fileUploads = attachments.length > 0 ? ctx.get('fileUploads') : null
+        if (attachments.length > 0 && (!fileUploads?.uploadImageStream || !fileUploads?.uploadStream)) {
+          return sendJson(res, 503, { ok: false, error: 'file-uploads unavailable' })
+        }
+
+        const abort = requestAbort(res, SAY_TIMEOUT_MS)
+        try {
+          const uploaded = []
+          for (const item of attachments) {
+            let value
+            if (item.kind === 'image') {
+              value = await fileUploads.uploadImageStream({
+                sessionId,
+                data: attachmentChunks(item.data),
+                mediaType: item.mediaType,
+                name: item.name,
+                signal: abort.signal,
+              })
+            } else {
+              value = await fileUploads.uploadStream({
+                sessionId,
+                data: attachmentChunks(item.data),
+                name: item.name,
+                signal: abort.signal,
+              })
+            }
+            const receiptId = typeof value?.receiptId === 'string' ? value.receiptId : ''
+            const attachment = item.kind === 'image' ? value?.image : value?.file
+            if (!receiptId || !attachment) throw new Error('upload returned no attachment receipt')
+            uploaded.push({ kind: item.kind, receiptId, attachment })
+          }
+
+          const content = []
+          if (text.trim()) content.push({ type: 'text', text })
+          for (const uploadedItem of uploaded) {
+            content.push({ type: 'file', receiptId: uploadedItem.receiptId })
+          }
+
           const value = await controller.prompt(
             {
               requestId: `pocket-${sessionId}-${Date.now()}`,
               sessionId,
               mode: body?.mode === 'steer' ? 'steer' : 'queue',
-              content: [{ type: 'text', text }],
+              content,
               clientTimeZone: body?.clientTimeZone,
             },
-            signal,
+            abort.signal,
           )
-          sendJson(res, 200, { ok: true, value })
+          sendJson(res, 200, { ok: true, value, attachments: uploaded })
         } catch (error) {
           ctx.logger?.warn?.(error)
-          sendJson(res, 500, { ok: false, error: String(error?.message ?? error) })
+          sendJson(res, attachmentSubmitErrorStatus(error), {
+            ok: false,
+            error: String(error?.message ?? error),
+          })
+        } finally {
+          abort.dispose()
         }
       },
     }),
@@ -833,6 +1024,136 @@ export function apply(ctx) {
         } catch (error) {
           ctx.logger?.warn?.(error)
           sendJson(res, 500, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    }),
+
+    // 读一个会话里的图片/文件附件字节。
+    //
+    //   GET /pocket/attachment?sessionId=&kind=image&attachmentId=&mediaType=&bytes=&width=&height=&name=
+    //   GET /pocket/attachment?sessionId=&kind=file&attachmentId=&name=&bytes=
+    //
+    // 引用字段来自 /pocket/messages 的 attachments 或 /pocket/say 的返回值；
+    // 图片经 ctx.attachments.readImage（摘要与元数据校验），文件经
+    // ctx.attachments.readFileStream（逐字节校验、分块流式写出）。
+    // 与 DSH 自己的 sessionController.attachment 一致：只校验引用本身，
+    // 不额外查会话是否存在（内容寻址 ID 不可猜，入口已由 owner 鉴权保护）。
+    safeRegister({
+      kind: 'exact',
+      path: '/pocket/attachment',
+      async handler(req, res) {
+        if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method-not-allowed' })
+        const url = new URL(req.url ?? '/', 'http://pocket.local')
+        let parsed
+        try {
+          parsed = parseAttachmentQuery(url.searchParams)
+        } catch (error) {
+          if (error instanceof AttachmentInputError) {
+            return sendJson(res, error.status, { ok: false, error: error.code })
+          }
+          throw error
+        }
+
+        const attachments = ctx.get('attachments')
+        if (!attachments?.readImage || !attachments?.readFileStream) {
+          return sendJson(res, 503, { ok: false, error: 'attachments unavailable' })
+        }
+
+        if (parsed.kind === 'image') {
+          let stored
+          try {
+            stored = await attachments.readImage(parsed.ref, AbortSignal.timeout(ATTACHMENT_READ_TIMEOUT_MS))
+          } catch (error) {
+            ctx.logger?.warn?.(error)
+            return sendJson(res, attachmentReadErrorStatus(error), {
+              ok: false,
+              error: String(error?.message ?? error),
+            })
+          }
+          if (res.writableEnded || res.destroyed) return
+          if (!stored?.data) {
+            return sendJson(res, 500, { ok: false, error: 'attachment-read-failed' })
+          }
+          const data = stored.data instanceof Uint8Array ? stored.data : new Uint8Array(stored.data)
+          res.writeHead(200, {
+            'content-type': typeof stored.ref?.mediaType === 'string' && stored.ref.mediaType
+              ? stored.ref.mediaType
+              : parsed.ref.mediaType,
+            'content-length': String(data.byteLength),
+            'cache-control': 'private, max-age=3600',
+            'x-content-type-options': 'nosniff',
+          })
+          res.end(data)
+          return
+        }
+
+        // 文件：先取第一块再发响应头，这样「文件不存在/引用非法」还能回 JSON 错误。
+        // 文件名含字面 '+' 时，Swift URLComponents 不编码它、标准查询解码会把它当空格；
+        // 第一次找不到/引用不符就用字面 '+' 的候选名再试一次。
+        const candidateRefs = [parsed.ref]
+        const plusName = literalPlusFileName(url.search, parsed.ref.name)
+        if (plusName !== null) candidateRefs.push({ ...parsed.ref, name: plusName })
+        const abort = requestAbort(res, ATTACHMENT_READ_TIMEOUT_MS)
+        let iterator
+        let resolvedRef = parsed.ref
+        try {
+          let first
+          try {
+            let firstError
+            for (const candidateRef of candidateRefs) {
+              const stream = attachments.readFileStream(candidateRef, abort.signal)
+              const candidateIterator = stream[Symbol.asyncIterator]()
+              try {
+                first = await candidateIterator.next()
+                iterator = candidateIterator
+                resolvedRef = candidateRef
+                firstError = undefined
+                break
+              } catch (error) {
+                firstError = error
+                try { await candidateIterator.return?.() } catch {}
+                const retryable = error?.code === 'ATTACHMENT_NOT_FOUND' || error?.code === 'INVALID_ATTACHMENT_REF'
+                if (!retryable || abort.signal.aborted) break
+              }
+            }
+            if (firstError !== undefined) throw firstError
+          } catch (error) {
+            if (!res.writableEnded && !res.destroyed) {
+              ctx.logger?.warn?.(error)
+              sendJson(res, attachmentReadErrorStatus(error), {
+                ok: false,
+                error: String(error?.message ?? error),
+              })
+            }
+            return
+          }
+          if (res.writableEnded || res.destroyed) return
+          res.writeHead(200, {
+            'content-type': 'application/octet-stream',
+            'content-length': String(parsed.ref.bytes),
+            'content-disposition': contentDisposition(resolvedRef.name),
+            'cache-control': 'private, max-age=3600',
+            'x-content-type-options': 'nosniff',
+          })
+          try {
+            if (!first.done) {
+              await writeResponseChunk(res, first.value)
+              for (;;) {
+                const next = await iterator.next()
+                if (next.done) break
+                await writeResponseChunk(res, next.value)
+              }
+            }
+          } catch (error) {
+            // 响应头已发出，不能再回 JSON；断掉连接让客户端感知读取失败。
+            ctx.logger?.warn?.(error)
+            try { res.destroy(error instanceof Error ? error : undefined) } catch {}
+            return
+          }
+          if (!res.writableEnded) res.end()
+        } finally {
+          abort.dispose()
+          try { await iterator?.return?.() } catch {}
         }
       },
     }),

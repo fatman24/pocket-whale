@@ -7,6 +7,7 @@ import path from 'node:path'
 import {
   BUNDLE_TTL_MS,
   HandoffStore,
+  buildDigest,
   collectCandidates,
   createBundle,
   fileKind,
@@ -303,4 +304,37 @@ test('parseHandoff：解包往返、拒绝非法文件名', () => {
     { name: 'manifest.json', data: Buffer.from(JSON.stringify({ schema: 99, id: 'hf-rev-0004' })) },
   ])
   assert.throws(() => parseHandoff(badSchema), /unsupported-schema/)
+})
+
+test('buildDigest：纯附件消息退化成 [图片]/[文件：名字]，纯文本消息行为不变', () => {
+  const imageRef = {
+    attachmentId: `sha256:${'a'.repeat(64)}`, mediaType: 'image/jpeg', width: 1600, height: 900, bytes: 123, name: 'photo.jpg',
+  }
+  const fileRef = { attachmentId: `sha256:${'b'.repeat(64)}`, name: '报告.pdf', bytes: 456 }
+  const digest = buildDigest({
+    sessionId: 's1',
+    events: [
+      {
+        type: 'user/message',
+        seq: 1,
+        data: { source: { kind: 'user' }, content: [{ type: 'image', attachment: imageRef }] },
+      },
+      {
+        type: 'user/message',
+        seq: 2,
+        data: {
+          source: { kind: 'user' },
+          content: [{ type: 'file', attachment: fileRef }],
+        },
+      },
+      {
+        type: 'user/message',
+        seq: 3,
+        data: { source: { kind: 'user' }, content: [{ type: 'text', text: '普通文本' }] },
+      },
+    ],
+  })
+  assert.match(digest, /- \*\*你\*\*：\[图片\]/)
+  assert.match(digest, /- \*\*你\*\*：\[文件：报告\.pdf\]/)
+  assert.match(digest, /- \*\*你\*\*：普通文本/)
 })
