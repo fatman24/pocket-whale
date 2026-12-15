@@ -128,3 +128,203 @@ test('HTTP：管理接口只允许回环来源', async () => {
   assert.equal(body.ok, true)
   await gw.close()
 })
+
+/** 需要精确控制 Origin/Host 头时用 http.request（fetch 会改写/限制部分头）。 */
+function rawRequest(port, { path = '/', method = 'GET', headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path, method, headers }, (res) => {
+      const chunks = []
+      res.on('data', (chunk) => chunks.push(chunk))
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        body: Buffer.concat(chunks).toString('utf8'),
+      }))
+    })
+    req.on('error', reject)
+    if (body !== undefined) req.write(body)
+    req.end()
+  })
+}
+
+test('HTTP：管理接口拒绝恶意 Origin，CORS 不下发通配符', async () => {
+  const gw = new PairingGateway({ getTargetPort: () => 1234 })
+  const port = await gw.listen(0)
+  try {
+    const entry = gw.requestPairing({ name: 'iPhone', fingerprint: 'abcdef123456' }, '127.0.0.1')
+
+    const pending = await rawRequest(port, {
+      path: '/lan/pending',
+      headers: { origin: 'https://evil.example' },
+    })
+    assert.equal(pending.status, 403)
+    assert.equal(pending.headers['access-control-allow-origin'], undefined, '恶意 Origin 不能拿到 ACAO')
+    assert.notEqual(pending.headers['access-control-allow-origin'], '*')
+
+    const approve = await rawRequest(port, {
+      path: '/lan/approve',
+      method: 'POST',
+      headers: { origin: 'https://evil.example', 'content-type': 'application/json' },
+      body: JSON.stringify({ id: entry.id }),
+    })
+    assert.equal(approve.status, 403)
+    assert.equal(gw.pending().length, 1, '恶意网页不能批准设备')
+    assert.equal(gw.devices.length, 0)
+
+    const devices = await rawRequest(port, {
+      path: '/lan/devices',
+      headers: { origin: 'https://evil.example' },
+    })
+    assert.equal(devices.status, 403)
+
+    const preflight = await rawRequest(port, {
+      path: '/lan/pending',
+      method: 'OPTIONS',
+      headers: { origin: 'https://evil.example', 'access-control-request-method': 'GET' },
+    })
+    assert.equal(preflight.status, 403)
+    assert.equal(preflight.headers['access-control-allow-origin'], undefined)
+
+    // 形似回环的域名（127.0.0.1.evil.example / localhost.evil.example）不是回环 Origin
+    for (const fakeOrigin of ['http://127.0.0.1.evil.example:7331', 'http://localhost.evil.example:7331']) {
+      const lookalike = await rawRequest(port, { path: '/lan/pending', headers: { origin: fakeOrigin } })
+      assert.equal(lookalike.status, 403, `${fakeOrigin} 不能当作本机面板`)
+      assert.equal(lookalike.headers['access-control-allow-origin'], undefined)
+    }
+
+    const pair = await rawRequest(port, {
+      path: '/lan/pair',
+      method: 'POST',
+      headers: { origin: 'https://evil.example', 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'evil', fingerprint: 'ffffffff' }),
+    })
+    assert.equal(pair.status, 403, '恶意网页不能往面板里塞配对请求')
+    assert.equal(gw.pending().length, 1)
+  } finally {
+    await gw.close()
+  }
+})
+
+test('HTTP：管理接口校验 Host，挡住 DNS rebinding（evil.com → 127.0.0.1）', async () => {
+  const gw = new PairingGateway({ getTargetPort: () => 1234 })
+  const port = await gw.listen(0)
+  try {
+    // 即使攻击页把自己的 Origin 伪装成回环（或浏览器策略变化），Host 仍是 evil.com
+    const rebound = await rawRequest(port, {
+      path: '/lan/pending',
+      headers: { host: 'evil.example:48766', origin: 'http://127.0.0.1:7331' },
+    })
+    assert.equal(rebound.status, 403)
+    assert.equal(JSON.parse(rebound.body).error, 'bad-host')
+    assert.equal(rebound.headers['access-control-allow-origin'], undefined)
+
+    const approve = await rawRequest(port, {
+      path: '/lan/approve',
+      method: 'POST',
+      headers: { host: 'evil.example:48766', 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'whatever' }),
+    })
+    assert.equal(approve.status, 403)
+
+    const lookalikeHost = await rawRequest(port, {
+      path: '/lan/pending',
+      headers: { host: '127.0.0.1.evil.example:48766' },
+    })
+    assert.equal(lookalikeHost.status, 403, '形似 127.x 的域名 Host 也要拒绝')
+  } finally {
+    await gw.close()
+  }
+})
+
+test('HTTP：本机 DSH 面板（回环 Origin）可用，CORS 只回显该 Origin', async () => {
+  const gw = new PairingGateway({ getTargetPort: () => 1234 })
+  const port = await gw.listen(0)
+  try {
+    const origin = 'http://127.0.0.1:7331'
+    const entry = gw.requestPairing({ name: 'iPhone', fingerprint: 'abcdef123456' }, '127.0.0.1')
+    const pending = await rawRequest(port, { path: '/lan/pending', headers: { origin } })
+    assert.equal(pending.status, 200)
+    assert.equal(pending.headers['access-control-allow-origin'], origin)
+    assert.equal(pending.headers.vary, 'Origin')
+    assert.equal(JSON.parse(pending.body).pending[0].id, entry.id)
+
+    const approve = await rawRequest(port, {
+      path: '/lan/approve',
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ id: entry.id }),
+    })
+    assert.equal(approve.status, 200)
+    assert.equal(gw.devices.length, 1)
+
+    const devices = await rawRequest(port, { path: '/lan/devices', headers: { origin } })
+    assert.equal(devices.status, 200)
+    assert.equal(JSON.parse(devices.body).devices.length, 1)
+
+    const preflight = await rawRequest(port, {
+      path: '/lan/devices',
+      method: 'OPTIONS',
+      headers: { origin, 'access-control-request-method': 'GET' },
+    })
+    assert.equal(preflight.status, 204)
+    assert.equal(preflight.headers['access-control-allow-origin'], origin)
+    assert.equal(preflight.headers['access-control-allow-methods'], 'GET, POST, OPTIONS')
+
+    const localhost = await rawRequest(port, { path: '/lan/pending', headers: { origin: 'http://localhost:7331' } })
+    assert.equal(localhost.status, 200, 'localhost Origin 也是本机面板')
+    assert.equal(localhost.headers['access-control-allow-origin'], 'http://localhost:7331')
+  } finally {
+    await gw.close()
+  }
+})
+
+test('HTTP：iOS 原生无 Origin 请求仍可用（配对、轮询、管理），且不返回 ACAO', async () => {
+  const gw = new PairingGateway({ getTargetPort: () => 1234 })
+  const port = await gw.listen(0)
+  try {
+    const pair = await rawRequest(port, {
+      path: '/lan/pair',
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'iPhone', fingerprint: 'abcdef123456' }),
+    })
+    assert.equal(pair.status, 200)
+    const entry = JSON.parse(pair.body)
+    assert.equal(entry.status, 'pending')
+
+    const status = await rawRequest(port, { path: `/lan/pair-status?id=${entry.id}` })
+    assert.equal(status.status, 200)
+    assert.equal(JSON.parse(status.body).status, 'pending')
+
+    const pending = await rawRequest(port, { path: '/lan/pending' })
+    assert.equal(pending.status, 200)
+    assert.equal(pending.headers['access-control-allow-origin'], undefined, '无 Origin 不应返回 ACAO')
+    assert.equal(JSON.parse(pending.body).pending.length, 1)
+  } finally {
+    await gw.close()
+  }
+})
+
+test('HTTP：非回环来源不能访问管理接口（注入来源判定验证）', async () => {
+  const gw = new PairingGateway({ getTargetPort: () => 1234, isLoopback: () => false })
+  const port = await gw.listen(0)
+  try {
+    const pending = await rawRequest(port, { path: '/lan/pending' })
+    assert.equal(pending.status, 403)
+    assert.equal(JSON.parse(pending.body).error, 'loopback-only')
+
+    const devices = await rawRequest(port, { path: '/lan/devices' })
+    assert.equal(devices.status, 403)
+
+    // 局域网配对接口本身仍要对 LAN 上的手机开放
+    const pair = await rawRequest(port, {
+      path: '/lan/pair',
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'iPhone', fingerprint: 'abcdef123456' }),
+    })
+    assert.equal(pair.status, 200)
+  } finally {
+    await gw.close()
+  }
+})

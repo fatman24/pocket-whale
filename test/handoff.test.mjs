@@ -104,6 +104,23 @@ test('读文件：拒绝穿越、超限与不存在的名字', () => {
   assert.throws(() => loadPayloads({ cwd: dir, paths: ['big.pdf'] }), /file-too-large/)
 })
 
+test('读文件：以 ".." 开头的普通文件名（如 ..notes.md）不会被误判成路径穿越', () => {
+  const dir = tmpdir()
+  writeFile(dir, '..notes.md', 'dotdot-prefixed')
+  writeFile(dir, 'secret.md', 'ok')
+
+  const rows = collectCandidates({ cwd: dir, sessionCreatedAt: Date.now() - 1000 })
+  assert.ok(rows.some((row) => row.path === '..notes.md'), '候选列表要包含 ..notes.md')
+
+  const files = loadPayloads({ cwd: dir, paths: ['..notes.md'] })
+  assert.deepEqual(files.map((file) => file.path), ['..notes.md'])
+  assert.equal(files[0].data.toString(), 'dotdot-prefixed')
+
+  // 真正的穿越仍然要拒绝
+  assert.throws(() => loadPayloads({ cwd: dir, paths: ['../secret.md'] }), /file-not-allowed/)
+  assert.throws(() => loadPayloads({ cwd: dir, paths: ['..'] }), /file-not-allowed/)
+})
+
 test('tar：中文名 / 二进制 / 长路径都能往返', () => {
   const payload = Buffer.from([0, 1, 2, 255, 254, 10])
   const longName = 'files/' + 'n'.repeat(60) + '/' + 'm'.repeat(80) + '.docx'

@@ -10,7 +10,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { createBundle, listTar } from '../lib/handoff.js'
+import { createBundle, listTar, toTar } from '../lib/handoff.js'
 import { PLUGIN_VERSION, PROTOCOL_VERSION } from '../lib/handoff.js'
 
 const PACKAGE_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
@@ -780,8 +780,53 @@ test('发现响应：区分安装包版本与协议版本', async () => {
     assert.equal(reply.version, PACKAGE_VERSION, '发现响应上报安装包版本')
     assert.equal(reply.protocolVersion, PROTOCOL_VERSION, '协议版本单独上报')
     assert.equal(reply.port, 47311)
+    assert.equal(reply.lanPort, null, 'LAN 网关关闭时 lanPort 必须是 null，不能回退到默认 LAN_PORT')
   } finally {
     socket.close()
+    await mounted.close()
+  }
+})
+
+test('反向接力：文件名以 ".." 开头（..notes.md）能正常落盘，真正的穿越仍被拒绝', async () => {
+  const home = tmpdir('pocket-home-')
+  const cwd = tmpdir('pocket-ws-')
+  const inbox = tmpdir('pocket-inbox-')
+  process.env.DSH_POCKET_INBOX = inbox
+  const mounted = await mountPlugin({ cwd, home })
+  try {
+    const { tar, manifest } = createBundle({
+      id: 'hf-dotdot-1',
+      now: Date.now(),
+      session: { id: 's', cwd },
+      direction: 'to-desktop',
+      plan: '带一个 .. 开头的合法文件',
+      files: [handoffFile('..notes.md', 'dotdot-prefixed')],
+    })
+    assert.deepEqual(listTar(tar).map((entry) => entry.name).includes('files/..notes.md'), true)
+
+    const res = await fetch(`${mounted.base}/pocket/handoff/receive`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-pocket-handoff' },
+      body: tar,
+    })
+    const body = await res.json()
+    assert.equal(res.status, 200, JSON.stringify(body))
+    assert.deepEqual(body.files, ['..notes.md'])
+    assert.equal(fs.readFileSync(path.join(inbox, manifest.id, '..notes.md'), 'utf8'), 'dotdot-prefixed')
+
+    // 真正的 ../ 穿越必须在 tar 解析/落盘前被拒绝
+    const evil = toTar([
+      { name: 'manifest.json', data: Buffer.from(JSON.stringify({ schema: 1, id: 'hf-evil-1', files: [] })) },
+      { name: 'files/../escape.md', data: Buffer.from('x') },
+    ])
+    const bad = await fetch(`${mounted.base}/pocket/handoff/receive`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-pocket-handoff' },
+      body: evil,
+    })
+    assert.equal(bad.status, 400)
+  } finally {
+    delete process.env.DSH_POCKET_INBOX
     await mounted.close()
   }
 })

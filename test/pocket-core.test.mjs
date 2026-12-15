@@ -5,11 +5,13 @@ import {
   makeApprovalAnswerer,
   makeQuestionAnswerer,
   normalizeQuestionAnswers,
+  sameQuestionAnswers,
   toPocketQuestion,
   summarizeSessionEvent,
   toPocketApproval,
   toPocketSession,
   isMainSession,
+  pickModelSelection,
   DECIDED_TTL_MS,
   PENDING_TTL_MS,
 } from '../lib/pocket-core.js'
@@ -122,18 +124,83 @@ test('审批裁剪不泄露工具参数（请求本身也没有）', () => {
   assert.deepEqual(toPocketApproval(null, 'r2'), { id: 'r2', tool: null, reason: null, displayReason: null, callId: null })
 })
 
-test('answerer：没有 id 的请求交给 next()，不拦截别人', async () => {
+test('approval displayReason 是本地化对象时转成字符串（优先 zh，其次 en，再取首值）', () => {
+  // 真实 DSH ApprovalRequestEvent.displayReason: { readonly en: string; readonly [locale: string]: string }
+  assert.equal(
+    toPocketApproval({ toolName: 'bash', displayReason: { en: 'Needs network', zh: '需要网络' } }, 'r1').displayReason,
+    '需要网络',
+  )
+  assert.equal(
+    toPocketApproval({ toolName: 'bash', displayReason: { en: 'Needs network', ja: 'ネットワークが必要' } }, 'r2').displayReason,
+    'Needs network',
+  )
+  assert.equal(
+    toPocketApproval({ toolName: 'bash', displayReason: { ja: 'ネットワークが必要' } }, 'r3').displayReason,
+    'ネットワークが必要',
+  )
+  assert.equal(toPocketApproval({ displayReason: { en: '  ' } }, 'r4').displayReason, null)
+  const card = toPocketApproval({ toolName: 'bash', displayReason: { en: 'Needs network', zh: '需要网络' } }, 'r5')
+  for (const field of ['id', 'tool', 'reason', 'displayReason', 'callId']) {
+    assert.ok(card[field] === null || typeof card[field] === 'string', `${field} 必须能按 iOS String? 解码`)
+  }
+})
+
+test('answerer：真实 DSH 请求没有 id 时生成唯一 id，卡片广播后 answer 能解阻塞', async () => {
   const events = []
   const book = new DecisionBook()
   const answer = makeApprovalAnswerer({ book, broadcast: (e) => events.push(e) })
+  // 真实形状（dsh-user-approval/types.ts ApprovalRequestEvent）：没有 id / requestId
+  const realRequest = {
+    agent: { session: { id: 'session-x' } },
+    toolName: 'bash',
+    callId: 'call-1',
+    reason: 'needs network',
+    displayReason: { en: 'Needs network', zh: '需要网络' },
+    signal: new AbortController().signal,
+  }
+  const first = answer(realRequest, async () => 'desktop')
+  const second = answer({ ...realRequest, callId: 'call-2' }, async () => 'desktop')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+
+  const cards = events.filter((event) => event.type === 'approval/requested').map((event) => event.request)
+  assert.equal(cards.length, 2, '两个真实请求都要广播卡片')
+  const [cardA, cardB] = cards
+  assert.match(cardA.id, /^ap-/, '缺少 id 时必须生成稳定的审批 id')
+  assert.equal(cardB.id !== cardA.id, true, '并发请求的 id 必须唯一')
+  assert.equal(cardA.tool, 'bash')
+  assert.equal(cardA.displayReason, '需要网络')
+  assert.equal(cardA.callId, 'call-1')
+
+  // 手机端按卡片上的 id 回答 → 对应的工具调用拿到结论，两张卡互不影响
+  book.decide(cardB.id, 'rejected')
+  book.decide(cardA.id, 'allowed-once')
+  assert.equal(await first, 'allowed-once')
+  assert.equal(await second, 'rejected')
+  assert.equal(book.pendingCount, 0)
+})
+
+test('answerer：没有 id 但手机不在前台时仍交给 next()，不广播也不占槽位', async () => {
+  const events = []
+  const book = new DecisionBook()
+  let cardId = null
+  const answer = makeApprovalAnswerer({
+    book,
+    broadcast: (e) => {
+      events.push(e)
+      if (e.type === 'approval/requested') cardId = e.request.id
+    },
+    shouldHandle: () => false,
+  })
   let nexted = false
   const out = await answer({ toolName: 'bash' }, async () => {
     nexted = true
-    return 'allowed-once'
+    return 'desktop'
   })
   assert.equal(nexted, true)
-  assert.equal(out, 'allowed-once')
-  assert.deepEqual(events, [], '没有 id 就不该广播给客户端')
+  assert.equal(out, 'desktop')
+  assert.deepEqual(events, [], '不接管就不该广播给客户端')
+  assert.equal(cardId, null)
+  assert.equal(book.pendingCount, 0)
 })
 
 test('answerer：有 id 时广播请求，并在客户端决定后返回结论', async () => {
@@ -161,6 +228,26 @@ test('answerer：信号已取消且没被批准时归一为 cancelled', async ()
   controller.abort()
   book.decide('r2', 'rejected')
   assert.equal(await pending, 'cancelled')
+})
+
+test('answerer：signal abort 后立即 cancelled，不等到 20s tick', async () => {
+  const events = []
+  // 真实插件里 onSettle 会把 settled 事件广播出去（index.js 的 approvalBroadcast）
+  const book = new DecisionBook({
+    onSettle: (id, outcome) => events.push({ type: 'approval/settled', id, outcome }),
+  })
+  const answer = makeApprovalAnswerer({ book, broadcast: (e) => events.push(e), tickMs: 20_000 })
+  const controller = new AbortController()
+  const started = Date.now()
+  const pending = answer({ toolName: 'bash', signal: controller.signal }, async () => 'desktop')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(events[0].type, 'approval/requested')
+  controller.abort()
+  assert.equal(await pending, 'cancelled')
+  assert.ok(Date.now() - started < 500, 'abort 必须立即收盘，而不是等下一个 tick')
+  assert.equal(book.pendingCount, 0)
+  assert.equal(events.at(-1).type, 'approval/settled')
+  assert.equal(events.at(-1).outcome, 'cancelled')
 })
 
 test('answerer：客户端一直不答，sweep 后按 unavailable 收盘（fail closed）', async () => {
@@ -449,7 +536,6 @@ test('decisionOf：待决/未知分别返回 pending/unknown', () => {
 })
 
 test('sameQuestionAnswers：多选顺序不敏感，不同答案/自定义文本能区分', async () => {
-  const { sameQuestionAnswers } = await import('../lib/pocket-core.js')
   const left = { answers: [{ id: 'q1', selected: ['A', 'B'] }, { id: 'q2', selected: [] }] }
   const reordered = { answers: [{ id: 'q2', selected: [] }, { id: 'q1', selected: ['B', 'A'] }] }
   assert.equal(sameQuestionAnswers(left, reordered), true)
@@ -458,4 +544,78 @@ test('sameQuestionAnswers：多选顺序不敏感，不同答案/自定义文本
     { answers: [{ id: 'q1', selected: [], custom: 'x' }] },
     { answers: [{ id: 'q1', selected: [], custom: 'y' }] }
   ), false)
+})
+
+test('sameQuestionAnswers：custom 两侧都 trim 后再比较（重试带空白仍算重放）', () => {
+  const settled = { answers: [{ id: 'q1', selected: ['按现有内容写'], custom: '补一句风险' }] }
+  const retried = { answers: [{ id: 'q1', selected: ['按现有内容写'], custom: '  补一句风险  ' }] }
+  assert.equal(sameQuestionAnswers(settled, retried), true)
+  assert.equal(sameQuestionAnswers(
+    { answers: [{ id: 'q1', selected: [], custom: '  ' }] },
+    { answers: [{ id: 'q1', selected: [] }] },
+  ), true, '只有空白的 custom 等同于没有 custom')
+})
+
+test('提问：signal abort 后立即 cancelled 并广播 settled，不等到 20s tick', async () => {
+  const events = []
+  const book = new DecisionBook()
+  const controller = new AbortController()
+  const answerer = makeQuestionAnswerer({
+    book,
+    broadcast: (event) => events.push(event),
+    shouldHandle: () => true,
+    tickMs: 20_000,
+  })
+  const started = Date.now()
+  const pending = answerer({ ...questionRequest({ signal: controller.signal }) }, () => 'desktop')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(events[0].type, 'question/requested')
+  controller.abort()
+  await assert.rejects(pending, (error) => error?.name === 'AbortError')
+  assert.ok(Date.now() - started < 500, 'abort 必须立即收盘')
+  assert.equal(book.pendingCount, 0)
+  assert.equal(events.at(-1).type, 'question/settled')
+  assert.equal(events.at(-1).outcome, 'cancelled')
+})
+
+test('提问：answerer tick 里 sweep 到期提问，广播 settled unavailable，待答槽位清空', async () => {
+  const c = clock()
+  const events = []
+  const book = new DecisionBook({ now: c.now, pendingTtl: 30 })
+  const answerer = makeQuestionAnswerer({
+    book,
+    broadcast: (event) => events.push(event),
+    shouldHandle: () => true,
+    tickMs: 10,
+  })
+  const pending = answerer(questionRequest({ wait: { callId: 'call-ttl' } }), () => 'desktop')
+  await new Promise((resolve) => setTimeout(resolve, 1))
+  assert.equal(events[0].type, 'question/requested')
+  c.advance(31)
+  assert.equal(await pending, 'unavailable', '到期按 fail closed 处理，不默认作答')
+  assert.equal(book.pendingCount, 0)
+  assert.equal(events.at(-1).type, 'question/settled')
+  assert.equal(events.at(-1).outcome, 'unavailable')
+})
+
+test('pickModelSelection：从投影视图/原始状态里读 next ?? pending ?? lastUsed', () => {
+  const lastUsed = { provider: 'deepseek-official', model: 'deepseek-chat' }
+  const next = { provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'high' }
+  // sessionController.projections 的 sequenced baseline 形状
+  assert.deepEqual(
+    pickModelSelection({ kind: 'sequenced', asOfSeq: 3, values: { modelSelection: { lastUsed, next } } }),
+    next,
+  )
+  assert.deepEqual(
+    pickModelSelection({ kind: 'sequenced', asOfSeq: 3, values: { modelSelection: { lastUsed, next: null } } }),
+    lastUsed,
+  )
+  // 原始投影状态（pending/lastUsed）
+  assert.deepEqual(
+    pickModelSelection({ lastUsed, pending: { provider: 'anthropic', model: 'claude-sonnet-4-5' } }),
+    { provider: 'anthropic', model: 'claude-sonnet-4-5' },
+  )
+  assert.equal(pickModelSelection(null), null)
+  assert.equal(pickModelSelection({ values: { modelSelection: { lastUsed: null, next: null } } }), null)
+  assert.equal(pickModelSelection({ next: { provider: '', model: 'x' } }), null)
 })

@@ -173,6 +173,8 @@ window.__ModuleLoader__.load({
       const [folderPath, setFolderPath] = useState('')
       const [folderLoading, setFolderLoading] = useState(false)
       const [folderError, setFolderError] = useState(null)
+      // 选择/进文件夹的请求序号：切会话或连续点文件夹时，只认最后一次响应
+      const loadRef = useRef(0)
 
       const loadSessions = useCallback(async function () {
         try {
@@ -190,6 +192,7 @@ window.__ModuleLoader__.load({
       }, [currentSessionId])
 
       const select = useCallback(async function (id) {
+        const token = (loadRef.current += 1)
         setSessionId(id)
         setFolderPath('')
         setFolderLoading(false)
@@ -198,6 +201,7 @@ window.__ModuleLoader__.load({
         setResult(null)
         try {
           const body = await getJson('/pocket/handoff/candidates?sessionId=' + encodeURIComponent(id))
+          if (token !== loadRef.current) return
           if (!body.ok) throw new Error(body.error || '读取失败')
           setCandidates(body)
           const next = {}
@@ -207,17 +211,20 @@ window.__ModuleLoader__.load({
           setPicked(next)
           setError(null)
         } catch (error) {
+          if (token !== loadRef.current) return
           setError(error.message)
         }
       }, [])
 
       const openFolder = useCallback(async function (nextPath) {
         if (!sessionId) return
+        const token = (loadRef.current += 1)
         setFolderLoading(true)
         setFolderError(null)
         try {
           const body = await getJson('/pocket/handoff/candidates?sessionId=' + encodeURIComponent(sessionId)
             + '&path=' + encodeURIComponent(nextPath || ''))
+          if (token !== loadRef.current) return
           if (!body.ok) throw new Error(body.error || '读取文件夹失败')
           setCandidates(body)
           setFolderPath(nextPath || '')
@@ -229,9 +236,10 @@ window.__ModuleLoader__.load({
             return merged
           })
         } catch (error) {
+          if (token !== loadRef.current) return
           setFolderError(error.message)
         } finally {
-          setFolderLoading(false)
+          if (token === loadRef.current) setFolderLoading(false)
         }
       }, [sessionId])
 
@@ -255,6 +263,15 @@ window.__ModuleLoader__.load({
       })
       const count = Object.keys(picked).filter(function (key) { return picked[key] }).length
       const current = sessions.find(function (item) { return item.id === sessionId })
+
+      /** 路径是否被某个已勾选的上级文件夹覆盖（此时子项随文件夹走，不能再单独改）。 */
+      function inheritedFromFolder(path) {
+        const parts = String(path).split('/')
+        for (let i = 1; i < parts.length; i += 1) {
+          if (picked[parts.slice(0, i).join('/')]) return true
+        }
+        return false
+      }
 
       async function create() {
         if (!sessionId || busy) return
@@ -357,7 +374,7 @@ window.__ModuleLoader__.load({
                     }),
                   }, (session.title || '未命名会话')
                     + (isCurrent ? ' · 当前会话' : '')
-                    + (session.live ? ' · 运行中' : ''))
+                    + (session.running ? ' · 运行中' : ''))
                 }))),
         candidates
           ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
@@ -379,13 +396,14 @@ window.__ModuleLoader__.load({
               files.length === 0
                 ? h(Hint, null, '这个目录里没有可接力的文件。')
                 : files.slice(0, 60).map(function (file) {
-                  const on = Boolean(picked[file.path])
+                  const inherited = inheritedFromFolder(file.path)
+                  const on = inherited || Boolean(picked[file.path])
                   const folder = Boolean(file.isDirectory)
                   const emptyFolder = folder && Number(file.fileCount || 0) === 0
-                  const disabled = Boolean(file.tooLarge) || emptyFolder
+                  const disabled = Boolean(file.tooLarge) || emptyFolder || inherited
                   const detail = folder
-                    ? (emptyFolder ? '空文件夹' : disabled ? '超过 25MB/60MB/40 个文件限制' : String(file.fileCount || 0) + ' 个文件')
-                    : (file.tooLarge ? '超过单文件 25MB' : String(file.kind || '文件'))
+                    ? (emptyFolder ? '空文件夹' : inherited ? '随上级文件夹' : disabled ? '超过 25MB/60MB/40 个文件限制' : String(file.fileCount || 0) + ' 个文件')
+                    : (file.tooLarge ? '超过单文件 25MB' : inherited ? '随上级文件夹' : String(file.kind || '文件'))
                   return h('div', {
                     key: file.path,
                     title: file.path,
@@ -402,7 +420,16 @@ window.__ModuleLoader__.load({
                           if (disabled) return
                           setPicked(function (old) {
                             const next = Object.assign({}, old)
-                            next[file.path] = !on
+                            const now = !old[file.path]
+                            // 勾/取消文件夹时把它下面的子项一起清掉：避免父子同时计数，
+                            // 也避免取消文件夹后子项还留在已选列表里被单独打走。
+                            if (folder) {
+                              Object.keys(next).forEach(function (key) {
+                                if (key.indexOf(file.path + '/') === 0) delete next[key]
+                              })
+                            }
+                            if (now) next[file.path] = true
+                            else delete next[file.path]
                             return next
                           })
                         },
@@ -431,7 +458,7 @@ window.__ModuleLoader__.load({
             }),
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
               h('div', { style: { fontSize: 11, opacity: 0.55, flex: 1 } },
-                current && current.live ? '注意：这个会话还在跑，手机接手前先在电脑上停掉。' : ''),
+                current && current.running ? '注意：这个会话还在跑，手机接手前先在电脑上停掉。' : ''),
               h('button', {
                 onClick: create,
                 disabled: busy || count === 0,

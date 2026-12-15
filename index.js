@@ -39,6 +39,8 @@ import {
   makeApprovalAnswerer,
   makeQuestionAnswerer,
   normalizeQuestionAnswers,
+  PENDING_TTL_MS,
+  pickModelSelection,
   sameQuestionAnswers,
   summarizeSessionEvent,
   isMainSession,
@@ -175,7 +177,12 @@ export function apply(ctx) {
     }
   }
 
+  // 挂起请求的 TTL；联调/测试可用 DSH_POCKET_PENDING_TTL_MS 缩短（默认 30 分钟）。
+  const PENDING_TTL = Number(process.env.DSH_POCKET_PENDING_TTL_MS) > 0
+    ? Number(process.env.DSH_POCKET_PENDING_TTL_MS)
+    : PENDING_TTL_MS
   const book = new DecisionBook({
+    pendingTtl: PENDING_TTL,
     // 结算也走 approvalBroadcast：否则待批表里会留下已经答过的请求，
     // 手机重连时又补发一张幽灵卡片。
     onSettle: (id, outcome) => approvalBroadcast({ type: 'approval/settled', id, outcome }),
@@ -199,7 +206,14 @@ export function apply(ctx) {
     return presence.foreground && Date.now() - presence.at < PRESENCE_TTL_MS
   }
 
-  const questionBook = new DecisionBook()
+  const questionBook = new DecisionBook({
+    pendingTtl: PENDING_TTL,
+    // 到期由 DecisionBook 收盘：同步广播 settled unavailable 并清掉待答表。
+    // answerer 醒来后还会补广播一次，questionBroadcast 会按 id+outcome 去重。
+    onSettle: (id, outcome) => {
+      if (outcome === 'unavailable') questionBroadcast({ type: 'question/settled', id, outcome: 'unavailable' })
+    },
+  })
   const pendingQuestions = new Map()
   const pendingApprovals = new Map()
   /** 已结算但没进 DecisionBook 的结果（转交桌面/取消），HTTP 侧要给明确答复。 */
@@ -212,9 +226,12 @@ export function apply(ctx) {
       pendingQuestions.set(event.request.id, event.request)
       questionStats.asked += 1
     } else if (event.type === 'question/settled') {
+      const now = Date.now()
+      const previous = settledQuestions.get(event.id)
+      // 同一个结算可能由 sweep 的 onSettle 与 answerer 各触发一次，只广播一次
+      if (event.outcome && previous?.outcome === event.outcome && now - previous.at <= DECIDED_TTL_MS) return
       pendingQuestions.delete(event.id)
       if (event.outcome) {
-        const now = Date.now()
         for (const [id, seen] of settledQuestions) {
           if (now - seen.at > DECIDED_TTL_MS) settledQuestions.delete(id)
         }
@@ -325,7 +342,8 @@ export function apply(ctx) {
     for (const file of parsed.files) {
       const target = path.resolve(root, ...file.name.split('/'))
       const inside = path.relative(root, target)
-      if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) {
+      // 合法文件名可以以 ".." 开头（例如 "..notes.md"），只拒绝真正的上级目录穿越
+      if (!inside || inside === '..' || inside.startsWith('../') || inside.startsWith('..\\') || path.isAbsolute(inside)) {
         throw new Error(`file-not-allowed: ${file.name}`)
       }
       fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 })
@@ -475,6 +493,40 @@ export function apply(ctx) {
     }
   }
 
+  /**
+   * 读会话的模型选择。host 侧没有 client 的 `sessions.binding()`；
+   * 正确来源是 sessionController.projections()：sequenced baseline 的
+   * values.modelSelection 线格式是 { lastUsed, next }，next 已经是 pending ?? lastUsed。
+   * 拿不到再退回 sessionQuery.observeSession({ projectionMode: 'all' }) 的投影快照。
+   */
+  async function readModelSelection(sessionId) {
+    const controller = ctx.get('sessionController')
+    if (controller?.projections) {
+      try {
+        const value = await controller.projections({ sessionId }, AbortSignal.timeout(10_000))
+        return pickModelSelection(value)
+      } catch (error) {
+        ctx.logger?.warn?.(`pocket-whale: model projection read failed: ${error?.message ?? error}`)
+      }
+    }
+    const query = ctx.get('sessionQuery')
+    if (query?.observeSession) {
+      let observation = null
+      try {
+        observation = await query.observeSession(sessionId, { projectionMode: 'all' })
+        return pickModelSelection(observation?.projections)
+      } catch (error) {
+        ctx.logger?.warn?.(`pocket-whale: model observation read failed: ${error?.message ?? error}`)
+      } finally {
+        try {
+          if (typeof observation?.[Symbol.dispose] === 'function') observation[Symbol.dispose]()
+          else observation?.dispose?.()
+        } catch {}
+      }
+    }
+    return null
+  }
+
   function sendHandoffFile(res, buffer, filename) {
     res.writeHead(200, {
       'content-type': 'application/x-pocket-handoff',
@@ -540,9 +592,9 @@ export function apply(ctx) {
           const sessions = records.map(toPocketSession)
 
           // 标题是单独 fold 出来的（session-title），列表里没有，要逐条读。
-          // 只给最近 20 条补标题：手表上本来也只显示前几条。
+          // 前 100 条补标题：手机/手表能翻到的列表都尽量有标题。
           if (typeof query.readTitle === 'function') {
-            const head = sessions.slice(0, 20)
+            const head = sessions.slice(0, 100)
             await Promise.all(head.map(async (row) => {
               if (!row.id) return
               try {
@@ -585,15 +637,23 @@ export function apply(ctx) {
 
           // 用 sessionController.state 的 running 判断“当前 turn 是否在跑”；
           // live 只是 Agent 驻留，不能拿来驱动后台任务/运行中状态。
+          // state(request, signal) 的第二个参数是必需的 AbortSignal（缺了会立刻抛错，
+          // 被 catch 吞掉后 running 永远 false）。
           const controller = ctx.get('sessionController')
           if (controller?.state) {
+            const failures = []
             await Promise.all(visible.map(async (row) => {
               if (!row.id) return
               try {
-                const state = await controller.state({ sessionId: row.id })
+                const state = await controller.state({ sessionId: row.id }, AbortSignal.timeout(5_000))
                 row.running = Boolean(state?.running ?? state?.active)
-              } catch {}
+              } catch (error) {
+                failures.push(`${row.id}: ${error?.message ?? error}`)
+              }
             }))
+            if (failures.length > 0) {
+              ctx.logger?.warn?.(`pocket-whale: session state unavailable (${failures.length}/${visible.length}): ${failures[0]}`)
+            }
           }
           sendJson(res, 200, { ok: true, sessions: visible })
         } catch (error) {
@@ -913,14 +973,16 @@ export function apply(ctx) {
           const url = new URL(req.url, 'http://127.0.0.1')
           const sessionId = url.searchParams.get('sessionId') ?? ''
           if (!sessionId) return sendJson(res, 400, { ok: false, error: 'missing-sessionId' })
+          const controller = ctx.get('sessionController')
+          const query = ctx.get('sessionQuery')
+          if (!controller?.projections && !query?.observeSession) {
+            return sendJson(res, 503, { ok: false, error: 'session-projection unavailable' })
+          }
           try {
-            const sessions = ctx.get('sessions')
-            const binding = sessions?.binding?.(sessionId)
-            const projection = binding?.session?.projections?.faceOf?.('modelSelection')
-            const state = projection?.getSnapshot?.()
-            const selection = state?.next ?? state?.lastUsed ?? null
+            const selection = await readModelSelection(sessionId)
             sendJson(res, 200, { ok: true, selection })
           } catch (error) {
+            ctx.logger?.warn?.(error)
             sendJson(res, 500, { ok: false, error: String(error?.message ?? error) })
           }
           return
@@ -1026,6 +1088,16 @@ export function apply(ctx) {
         // 但客户端丢了回执后又重试」误判成 409（issue #5）。
         const decision = questionBook.decisionOf(id)
         if (decision.status === 'decided') {
+          // 转交/取消/到期不是答案批次，不能拿去和提交的 answers 比；给客户端明确的错误码。
+          if (decision.outcome === 'delegated') {
+            return sendJson(res, 409, { ok: false, error: 'question-delegated', id })
+          }
+          if (decision.outcome === 'cancelled') {
+            return sendJson(res, 409, { ok: false, error: 'question-cancelled', id })
+          }
+          if (decision.outcome === 'unavailable') {
+            return sendJson(res, 409, { ok: false, error: 'unknown-or-expired-question', id })
+          }
           if (sameQuestionAnswers(decision.outcome, body)) {
             return sendJson(res, 200, { ok: true, id, replayed: true })
           }
@@ -1304,7 +1376,15 @@ export function apply(ctx) {
       kind: 'exact',
       path: '/pocket/sweep',
       handler(_req, res) {
-        sendJson(res, 200, { ok: true, expired: book.sweep(), pending: book.pendingCount })
+        const expired = book.sweep()
+        const expiredQuestions = questionBook.sweep()
+        sendJson(res, 200, {
+          ok: true,
+          expired,
+          questions: expiredQuestions,
+          pending: book.pendingCount,
+          questionsPending: pendingQuestions.size,
+        })
       },
     }),
   ]
@@ -1333,7 +1413,8 @@ export function apply(ctx) {
         port,
         origin,
         loopbackOnly,
-        lanPort: gateway?.port ?? LAN_PORT,
+        // 只上报实际监听成功的网关端口：网关没起来就是 null，不要拿配置端口冒充
+        lanPort: gateway?.port ?? null,
         profile: process.env.DSH_PROFILE ?? null,
       }))
       discoverySocket.send(reply, rinfo.port, rinfo.address, () => {})
@@ -1431,7 +1512,10 @@ export function apply(ctx) {
     startGateway()
   }
 
-  const sweeper = setInterval(() => book.sweep(), 60_000)
+  const sweeper = setInterval(() => {
+    book.sweep()
+    questionBook.sweep()
+  }, 60_000)
   sweeper.unref?.()
 
   ctx.logger?.info?.('pocket-whale: routes registered')
