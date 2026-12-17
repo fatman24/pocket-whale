@@ -153,6 +153,8 @@ async function mountPlugin({
     get(name) {
       if (name === 'sessionController') return sessionController
       if (name === 'sessionQuery') return sessionQuery
+      if (name === 'modelController') return hooks.modelController
+      if (name === 'agentDefaultModel') return hooks.agentDefaultModel
       return undefined
     },
     on(event, handler) {
@@ -663,4 +665,37 @@ test('DSH 0.3 路由准入：有效的 Pocket 设备 token 可按匿名放行，
   // 所有注册的 /pocket 路由都要有同样规则（否则手机在 0.3 上会 401）。
   const missing = [...env.routeAuth.keys()].filter((path) => !path.startsWith('/pocket/'))
   assert.deepEqual(missing, [], '插件 Web 路由都应有 pocket token 准入规则')
+})
+
+
+test('模型目录：DSH 0.3 走 modelController.catalog；旧宿主回退 sessionController.modelCatalog', async (t) => {
+  const catalog = {
+    default: { provider: 'deepseek-account', model: 'deepseek-flash' },
+    routableProviders: ['deepseek-account'],
+    groups: [{ id: 'deepseek-account', name: 'DeepSeek', models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash' }] }],
+    failures: [],
+  }
+  const env = await mountPlugin({ hooks: { modelController: { async catalog() { return catalog } } } })
+  t.after(() => env.close())
+  const newer = await getJson(`${env.base}/pocket/models`)
+  assert.equal(newer.status, 200)
+  assert.equal(newer.body.ok, true)
+  assert.equal(newer.body.version, undefined)
+  assert.deepEqual(newer.body.groups, catalog.groups)
+  assert.deepEqual(newer.body.default, catalog.default)
+
+  // 旧 DSH（0.2.x）只有 sessionController.modelCatalog
+  const old = await mountPlugin({ hooks: { sessionController: { async modelCatalog() { return catalog } } } })
+  t.after(() => old.close())
+  const fallback = await getJson(`${old.base}/pocket/models`)
+  assert.equal(fallback.status, 200)
+  assert.deepEqual(fallback.body.groups, catalog.groups)
+  assert.deepEqual(fallback.body.default, catalog.default)
+
+  // 两者都没有时仍然是明确的 503（iOS 会显示可重试而不是空目录）。
+  const none = await mountPlugin({ hooks: { sessionController: null } })
+  t.after(() => none.close())
+  const missing = await getJson(`${none.base}/pocket/models`)
+  assert.equal(missing.status, 503)
+  assert.equal(missing.body.error, 'model-controller unavailable')
 })

@@ -1298,10 +1298,15 @@ export function apply(ctx) {
       path: '/pocket/models',
       async handler(req, res) {
         if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method-not-allowed' })
-        const controller = ctx.get('sessionController')
-        if (!controller?.modelCatalog) return sendJson(res, 503, { ok: false, error: 'session-controller unavailable' })
+        // DSH 0.3.0 起模型目录挪到 modelController.catalog()（models Remote namespace），
+        // sessionController.modelCatalog 已移除；旧 DSH（iOS 宿主 0.2.x）仍只有旧方法。
+        const modelController = ctx.get('modelController')
+        const sessionController = ctx.get('sessionController')
+        const newer = typeof modelController?.catalog === 'function'
+        const older = typeof sessionController?.modelCatalog === 'function'
+        if (!newer && !older) return sendJson(res, 503, { ok: false, error: 'model-controller unavailable' })
         try {
-          const catalog = await controller.modelCatalog()
+          const catalog = newer ? await modelController.catalog() : await sessionController.modelCatalog()
           sendJson(res, 200, { ok: true, ...catalog })
         } catch (error) {
           ctx.logger?.warn?.(error)
