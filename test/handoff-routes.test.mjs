@@ -141,7 +141,7 @@ test('接力路由：候选 → 生成 → 列表 → 下载 → 删除', async 
   const mounted = await mountPlugin({ cwd, home })
   try {
     const status = await getJson(`${mounted.base}/pocket/status`)
-    assert.equal(PACKAGE_VERSION, '1.0.2', 'package.json 版本')
+    assert.equal(PACKAGE_VERSION, '1.0.3', 'package.json 版本')
     assert.equal(status.body.version, PACKAGE_VERSION, '状态接口上报安装包版本')
     assert.equal(status.body.version, PLUGIN_VERSION, '状态版本来自同一个来源')
     assert.equal(status.body.protocolVersion, PROTOCOL_VERSION, '协议版本单独上报')

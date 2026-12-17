@@ -278,6 +278,44 @@ test('HTTP：本机 DSH 面板（回环 Origin）可用，CORS 只回显该 Orig
   }
 })
 
+test('HTTP：DSH 桌面应用 dsh-app://app Origin 可用（0.3 桌面页面），相似/其他 scheme 仍拒绝', async () => {
+  const gw = new PairingGateway({ getTargetPort: () => 1234 })
+  const port = await gw.listen(0)
+  try {
+    const origin = 'dsh-app://app'
+    const pending = await rawRequest(port, { path: '/lan/pending', headers: { origin } })
+    assert.equal(pending.status, 200, 'DSH 桌面应用页面应能读取待批列表')
+    assert.equal(pending.headers['access-control-allow-origin'], origin)
+    assert.equal(pending.headers.vary, 'Origin')
+
+    const preflight = await rawRequest(port, {
+      path: '/lan/devices',
+      method: 'OPTIONS',
+      headers: { origin, 'access-control-request-method': 'GET' },
+    })
+    assert.equal(preflight.status, 204)
+    assert.equal(preflight.headers['access-control-allow-origin'], origin)
+    assert.equal(preflight.headers['access-control-allow-methods'], 'GET, POST, OPTIONS')
+
+    const approve = await rawRequest(port, {
+      path: '/lan/approve',
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'not-found' }),
+    })
+    assert.equal(approve.status, 404, '管理 POST 应通过 Origin 检查（404 表示路由已到达）')
+    assert.equal(approve.headers['access-control-allow-origin'], origin)
+
+    for (const fakeOrigin of ['dsh-app://evil', 'dsh-app://app.evil.example', 'file://app', 'null']) {
+      const denied = await rawRequest(port, { path: '/lan/pending', headers: { origin: fakeOrigin } })
+      assert.equal(denied.status, 403, `${fakeOrigin} 不能当作 DSH 桌面页面`)
+      assert.equal(denied.headers['access-control-allow-origin'], undefined)
+    }
+  } finally {
+    await gw.close()
+  }
+})
+
 test('HTTP：iOS 原生无 Origin 请求仍可用（配对、轮询、管理），且不返回 ACAO', async () => {
   const gw = new PairingGateway({ getTargetPort: () => 1234 })
   const port = await gw.listen(0)
