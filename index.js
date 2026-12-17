@@ -406,10 +406,35 @@ export function apply(ctx) {
   // 门控保证手机不在手里时审批仍然走桌面 UI。
   const disposeApproval = ctx.on('approval/request', answer, { prepend: true })
 
+  function authHeader(headers) {
+    if (!headers) return ''
+    if (typeof headers.get === 'function') return String(headers.get('authorization') ?? '')
+    const value = headers.authorization ?? headers.Authorization
+    return Array.isArray(value) ? String(value[0] ?? '') : String(value ?? '')
+  }
+
+  /**
+   * DSH 0.3 起 Web 路由默认要求登录；而 LAN 网关转发的是手机的 Pocket 设备 token。
+   * 有效设备 token 按匿名路由放行（网关已先验一次，这里再验一次），其余请求仍走
+   * DSH 自己的登录准入。DSH 0.2.x 不读取 auth 字段，本规则对它是无害的空操作。
+   */
+  function pocketRouteAuth(route) {
+    const fallback = route.auth
+    return (request) => {
+      const header = authHeader(request?.headers)
+      if (header.startsWith('Bearer ')) {
+        try {
+          if (gateway?.isDeviceToken?.(header.slice(7).trim())) return 'anonymous'
+        } catch {}
+      }
+      return typeof fallback === 'function' ? fallback(request) : fallback ?? 'required'
+    }
+  }
+
   /** 重复注册（热重装时旧实例还在）不炸掉整个插件，只记一条警告。 */
   function safeRegister(route) {
     try {
-      return ctx.webServer.register(route)
+      return ctx.webServer.register({ ...route, auth: pocketRouteAuth(route) })
     } catch (error) {
       ctx.logger?.warn?.(`pocket-whale: route ${route.path} already registered: ${error?.message ?? error}`)
       return () => {}

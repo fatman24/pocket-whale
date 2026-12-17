@@ -86,9 +86,11 @@ async function mountPlugin({
   discoveryPort,
   pendingTtlMs,
   questionTickMs,
+  devices,
 } = {}) {
   const home = tmpdir('pocket-host-home-')
   process.env.DSH_HOME = home
+  if (devices) fs.writeFileSync(path.join(home, 'pocket-devices.json'), JSON.stringify(devices), { mode: 0o600 })
   process.env.DSH_POCKET_LAN = lan ? '1' : '0'
   process.env.DSH_POCKET_DISCOVERY = '0'
   if (lan && lanPort) process.env.DSH_POCKET_LAN_PORT = String(lanPort)
@@ -100,6 +102,7 @@ async function mountPlugin({
   if (questionTickMs) process.env.DSH_POCKET_QUESTION_TICK_MS = String(questionTickMs)
 
   const routes = new Map()
+  const routeAuth = new Map()
   const listeners = new Map()
   const logs = []
   // webServer.port 必须是非 0 值：发现响应用它做 reachability 判断（0 会被当成"宿主未就绪"）
@@ -142,7 +145,8 @@ async function mountPlugin({
       port: hostPort,
       register(route) {
         routes.set(route.path, route.handler)
-        return () => routes.delete(route.path)
+        if (route.auth) routeAuth.set(route.path, route.auth)
+        return () => { routes.delete(route.path); routeAuth.delete(route.path) }
       },
       getOrigin() { return null },
     },
@@ -183,6 +187,7 @@ async function mountPlugin({
   return {
     base,
     logs,
+    routeAuth,
     listener: (event) => listeners.get(event),
     async close() {
       await new Promise((resolve) => server.close(resolve))
@@ -638,4 +643,24 @@ test('发现响应：lanPort 是实际监听成功的网关端口', async () => 
   } finally {
     await mounted.close()
   }
+})
+
+
+test('DSH 0.3 路由准入：有效的 Pocket 设备 token 可按匿名放行，其余请求仍要求 DSH 登录', async (t) => {
+  const token = 'pocket-device-token-for-route-auth-test'
+  const env = await mountPlugin({
+    lan: true,
+    lanPort: await freeTcpPort(),
+    devices: { [token]: { id: 'test-device', name: 'iPhone' } },
+  })
+  t.after(() => env.close())
+  const auth = env.routeAuth.get('/pocket/status')
+  assert.equal(typeof auth, 'function', '/pocket/status 应带上 DSH 0.3 的 auth 规则')
+  assert.equal(auth({ headers: { authorization: `Bearer ${token}` } }), 'anonymous', '手机配对 token 应放行')
+  assert.equal(auth({ headers: { authorization: `Bearer ${token}-wrong` } }), 'required', '错误 token 不得放行')
+  assert.equal(auth({ headers: {} }), 'required', '无凭据仍走 DSH 登录')
+  assert.equal(auth({ headers: new Headers({ authorization: `Bearer ${token}` }) }), 'anonymous', '应支持 Headers 对象')
+  // 所有注册的 /pocket 路由都要有同样规则（否则手机在 0.3 上会 401）。
+  const missing = [...env.routeAuth.keys()].filter((path) => !path.startsWith('/pocket/'))
+  assert.deepEqual(missing, [], '插件 Web 路由都应有 pocket token 准入规则')
 })
